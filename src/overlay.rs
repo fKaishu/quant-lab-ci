@@ -1,0 +1,248 @@
+//! 検査される側。`bad` では、わざと正しくない設定にして、検査役が異常に気づけるかを試す。
+//! `bar` では、画面の下のタスクバーに重ね、重なりの順番の保ち方を比べる。
+use crate::os::{self, Rect};
+use std::{
+    io::BufRead,
+    sync::{
+        atomic::{AtomicBool, AtomicIsize, Ordering::SeqCst},
+        Mutex,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use tauri::{Emitter, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+
+/// 論理px。web/main.css と合わせる
+pub const SIZE: (f64, f64) = (240.0, 200.0);
+pub const HIT: (f64, f64, f64) = (120.0, 100.0, 50.0);
+/// `bar` の時に押せる円。web/bar.css と合わせる。下端が画面の下端に重なる
+pub const BAR_HIT: (f64, f64, f64) = (120.0, 180.0, 14.0);
+
+/// いつ最前面へ戻すか
+#[derive(Clone, Copy, PartialEq)]
+pub enum Keep {
+    /// 戻さない
+    Never,
+    /// 前面のウィンドウが変わった時に1回だけ
+    OnChange,
+    /// 前面のウィンドウが変わった時と、1秒ごと
+    EachSecond,
+    /// 33ミリ秒ごと
+    Always,
+    /// 隠れそうな時だけ。前面が変わった時と、その後の3秒、タスクバーが前面の間は1秒ごと。ほかは、操作があれば10秒ごと
+    Needed,
+}
+impl Keep {
+    /// 本来の戻し方。合否はこれだけで決め、ほかは比べるために見る
+    pub const MAIN: &'static str = "needed";
+    pub const ALL: [(&'static str, Keep); 5] = [
+        ("never", Keep::Never),
+        ("change", Keep::OnChange),
+        ("second", Keep::EachSecond),
+        ("always", Keep::Always),
+        ("needed", Keep::Needed),
+    ];
+}
+
+static LOADED: AtomicBool = AtomicBool::new(false);
+static LAST_WINDOW: AtomicIsize = AtomicIsize::new(0);
+
+#[tauri::command]
+fn loaded() {
+    LOADED.store(true, SeqCst);
+}
+
+#[tauri::command]
+fn clicked() {
+    // クリックで入力先が移っていたら、元のウィンドウへ返す
+    let took = os::foreground().ours;
+    println!("clicked {}", took as u8);
+    if took {
+        os::focus(LAST_WINDOW.load(SeqCst));
+    }
+}
+
+/// 数える輪ごとのこまの数、タイマーの数、ページが自分を見えていると思っているか
+static COUNTED: Mutex<(Vec<u32>, u32, bool)> = Mutex::new((vec![], 0, false));
+
+#[tauri::command]
+fn counted(counts: Vec<u32>, ticks: u32, visible: bool) {
+    *COUNTED.lock().unwrap() = (counts, ticks, visible);
+}
+
+/// 隠して作った窓を後から出した時と、隠してまた出した時に、こまが来るか。区切りごとの増え方を書く
+fn frames(win: WebviewWindow, x: i32) {
+    let Ok(h) = win.hwnd() else { return };
+    let hwnd = h.0 as isize;
+    while !LOADED.load(SeqCst) {
+        thread::sleep(Duration::from_millis(33));
+    }
+    let count = |name: &str, secs: u64| {
+        // 前の区切りの報告が届き終わるまで待つ
+        thread::sleep(Duration::from_millis(400));
+        let before = COUNTED.lock().unwrap().clone();
+        thread::sleep(Duration::from_secs(secs));
+        let now = COUNTED.lock().unwrap().clone();
+        let each = now.0.iter().enumerate().map(|(i, n)| n - before.0.get(i).unwrap_or(&0));
+        let each: Vec<String> = each.map(|n| n.to_string()).collect();
+        println!("frames {name} {} {} {}", now.2 as u8, now.1 - before.1, each.join(","));
+    };
+    let signal = |name: &str| {
+        let _ = win.emit(name, ());
+    };
+    // 出す前に頼んだこま
+    signal("add");
+    count("hidden", 2);
+    let fg = os::foreground();
+    let (w, h) = ((SIZE.0 * fg.scale).round() as i32, (SIZE.1 * fg.scale).round() as i32);
+    let r = Rect { x, y: fg.monitor.y + fg.monitor.h - h, w, h };
+    os::place(hwnd, r);
+    let _ = win.show();
+    os::raise(hwnd);
+    println!("at {hwnd} {} {} {} {} {}", r.x, r.y, r.w, r.h, fg.scale);
+    count("first", 3);
+    // 出した後に頼んだこま
+    signal("add");
+    count("more", 3);
+    let _ = win.hide();
+    signal("add");
+    count("hidden", 3);
+    let _ = win.show();
+    os::raise(hwnd);
+    count("again", 3);
+    // しばらく何も頼まなかった後
+    signal("stop");
+    count("quiet", 5);
+    signal("add");
+    count("late", 3);
+    println!("frames_end");
+}
+
+fn follow(win: WebviewWindow, bad: bool) {
+    let Ok(h) = win.hwnd() else { return };
+    let hwnd = h.0 as isize;
+    let (mut shown, mut taking_clicks, mut at) = (false, false, None);
+    loop {
+        thread::sleep(Duration::from_millis(33));
+        let fg = os::foreground();
+        if !fg.ours && fg.hwnd != 0 {
+            LAST_WINDOW.store(fg.hwnd, SeqCst);
+        }
+        let Some(a) = fg.window.filter(|_| !fg.ours && LOADED.load(SeqCst)) else { continue };
+        let (w, h) = ((SIZE.0 * fg.scale).round() as i32, (SIZE.1 * fg.scale).round() as i32);
+        let r = Rect { x: a.x + a.w - w, y: a.y + a.h - h, w, h };
+        os::place(hwnd, r);
+        if !shown {
+            let _ = win.show();
+            shown = true;
+        }
+        if at != Some(r) {
+            at = Some(r);
+            println!("at {hwnd} {} {} {} {} {}", r.x, r.y, r.w, r.h, fg.scale);
+        }
+        let c = os::cursor();
+        let dx = (c.0 as f64 - r.x as f64) / fg.scale - HIT.0;
+        let dy = (c.1 as f64 - r.y as f64) / fg.scale - HIT.1;
+        let want = bad || dx * dx + dy * dy <= HIT.2 * HIT.2;
+        if want != taking_clicks {
+            let _ = win.set_ignore_cursor_events(!want);
+            taking_clicks = want;
+        }
+    }
+}
+
+/// 画面の下端に合わせて置き続ける。x は物理px
+fn follow_bar(win: WebviewWindow, x: i32, keep: Keep) {
+    let Ok(h) = win.hwnd() else { return };
+    let hwnd = h.0 as isize;
+    while !LOADED.load(SeqCst) {
+        thread::sleep(Duration::from_millis(33));
+    }
+    let fg = os::foreground();
+    let (scale, bottom) = (fg.scale, fg.monitor.y + fg.monitor.h);
+    let (w, h) = ((SIZE.0 * scale).round() as i32, (SIZE.1 * scale).round() as i32);
+    let r = Rect { x, y: bottom - h, w, h };
+    os::place(hwnd, r);
+    let _ = win.show();
+    println!("at {hwnd} {} {} {} {} {scale}", r.x, r.y, r.w, r.h);
+    let (mut taking_clicks, mut front, mut raised) = (false, os::foreground().hwnd, Instant::now());
+    let (mut switched, mut looked, mut fg) = (Instant::now(), Instant::now(), os::foreground());
+    loop {
+        thread::sleep(Duration::from_millis(33));
+        // `Needed` は、前面を調べる回数も減らす
+        if keep != Keep::Needed || looked.elapsed() >= Duration::from_millis(150) {
+            (looked, fg) = (Instant::now(), os::foreground());
+        }
+        if !fg.ours && fg.hwnd != 0 {
+            LAST_WINDOW.store(fg.hwnd, SeqCst);
+        }
+        let changed = fg.hwnd != front;
+        front = fg.hwnd;
+        if changed {
+            switched = Instant::now();
+        }
+        let due = match keep {
+            Keep::Never => false,
+            Keep::OnChange => changed,
+            Keep::EachSecond => changed || raised.elapsed() >= Duration::from_secs(1),
+            Keep::Always => true,
+            Keep::Needed => {
+                let settling = switched.elapsed() < Duration::from_secs(3);
+                let touched = os::idle_secs() < raised.elapsed().as_secs_f64();
+                let wait = if settling || fg.window.is_none() { 1 } else { 10 };
+                changed || (settling || touched) && raised.elapsed() >= Duration::from_secs(wait)
+            }
+        };
+        if due {
+            os::raise(hwnd);
+            raised = Instant::now();
+        }
+        let c = os::cursor();
+        let dx = (c.0 as f64 - r.x as f64) / scale - BAR_HIT.0;
+        let dy = (c.1 as f64 - r.y as f64) / scale - BAR_HIT.1;
+        let want = dx * dx + dy * dy <= BAR_HIT.2 * BAR_HIT.2;
+        if want != taking_clicks {
+            let _ = win.set_ignore_cursor_events(!want);
+            taking_clicks = want;
+        }
+    }
+}
+
+pub fn run(bad: bool, bar: Option<(i32, Keep)>, beat: Option<i32>) {
+    tauri::Builder::default()
+        .invoke_handler(tauri::generate_handler![loaded, clicked, counted])
+        .setup(move |app| {
+            let page = if bar.is_some() || beat.is_some() { "bar.html" } else { "index.html" };
+            let win = WebviewWindowBuilder::new(app, "overlay", WebviewUrl::App(page.into()))
+                .title("overlay")
+                .inner_size(SIZE.0, SIZE.1)
+                .transparent(!bad)
+                .decorations(false)
+                .shadow(false)
+                .resizable(false)
+                .always_on_top(true)
+                .skip_taskbar(true)
+                .focusable(bad)
+                .focused(false)
+                .visible(false)
+                .content_protected(true)
+                .build()?;
+            win.set_ignore_cursor_events(true)?;
+            let w = win.clone();
+            thread::spawn(move || match (beat, bar) {
+                (Some(x), _) => frames(w, x),
+                (_, Some((x, keep))) => follow_bar(w, x, keep),
+                _ => follow(w, bad),
+            });
+            // 検査役が標準入力に1行送ったら、撮影から隠す設定を外す
+            thread::spawn(move || {
+                let mut line = String::new();
+                let _ = std::io::stdin().lock().read_line(&mut line);
+                let _ = win.set_content_protected(false);
+                println!("unprotected");
+            });
+            Ok(())
+        })
+        .run(tauri::generate_context!())
+        .expect("起動に失敗しました");
+}
