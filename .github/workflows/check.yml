@@ -1,0 +1,37 @@
+name: check
+on:
+  push:
+    branches: ["win-check/**"]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # 画面とマウスを取り合うので、同時に調べる時は機械を分ける
+        part:
+          - base
+          - switch
+          # 重ね方を比べる
+          - panel own
+          - panel owntold
+          - ties owntold
+          - restart owntold
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - if: matrix.part == 'base'
+        run: cargo fmt --check
+      - if: matrix.part == 'base'
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - if: matrix.part == 'base'
+        run: cargo test --locked
+      - run: cargo build --locked
+      - name: behavior
+        if: success() || failure()
+        timeout-minutes: 10
+        run: target\debug\wincheck.exe ${{ matrix.part }}
