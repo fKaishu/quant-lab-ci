@@ -1,0 +1,25 @@
+//! 透明な最前面ウィンドウの動作を、本物のWindowsで確かめる。
+//! 引数なしか `base` で基本の検査役、`switch` で窓を切り替えた時の検査役、`overlay` で検査される側として動く。
+#[cfg(not(windows))]
+compile_error!("Windows専用です");
+
+mod bar;
+mod driver;
+#[allow(dead_code)] // 使わない関数もlintとテストの対象にする
+mod os;
+mod overlay;
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "overlay") {
+        let bar = args.iter().position(|a| a == "bar").and_then(|i| {
+            let x = args.get(i + 1)?.parse().ok()?;
+            let keep = overlay::Keep::ALL.iter().find(|k| Some(k.0) == args.get(i + 2).map(String::as_str))?.1;
+            Some((x, keep))
+        });
+        let beat = args.iter().position(|a| a == "frames").and_then(|i| args.get(i + 1)?.parse().ok());
+        overlay::run(args.iter().any(|a| a == "bad"), bar, beat, args.iter().any(|a| a == "opens"));
+    } else {
+        std::process::exit(driver::run(args.first().is_some_and(|a| a == "switch")));
+    }
+}
