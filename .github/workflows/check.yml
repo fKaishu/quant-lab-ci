@@ -1,0 +1,31 @@
+name: check
+on:
+  push:
+    branches: ["win-check/**"]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # 画面とマウスを取り合うので、同時に調べる時は機械を分ける
+        # 重ね方を比べ直す時だけ、「press order」のように「範囲 名前」を足す。範囲は src/compare.rs、名前は src/overlay.rs の Keep
+        part: [load idle, load windows, load storm, load input, press told, press order, press orderbar, panel order, panel orderbar]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - if: matrix.part == 'base'
+        run: cargo fmt --check
+      - if: matrix.part == 'base'
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - if: matrix.part == 'base'
+        run: cargo test --locked
+      - run: cargo build --locked
+      - name: behavior
+        if: success() || failure()
+        timeout-minutes: 10
+        run: target\debug\wincheck.exe ${{ matrix.part }}
